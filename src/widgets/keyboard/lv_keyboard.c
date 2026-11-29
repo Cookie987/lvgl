@@ -258,7 +258,7 @@ static const lv_buttonmatrix_ctrl_t default_kb_ctrl_uc_map[] = {
     LV_KEYBOARD_CTRL_BUTTON_FLAGS | 5, LV_KB_BTN(4), LV_KB_BTN(4), LV_KB_BTN(4), LV_KB_BTN(4), LV_KB_BTN(4), LV_KB_BTN(4), LV_KB_BTN(4), LV_KB_BTN(4), LV_KB_BTN(4), LV_KB_BTN(4), LV_BUTTONMATRIX_CTRL_CHECKED | 7,
     LV_KEYBOARD_CTRL_BUTTON_FLAGS | 6, LV_KB_BTN(3), LV_KB_BTN(3), LV_KB_BTN(3), LV_KB_BTN(3), LV_KB_BTN(3), LV_KB_BTN(3), LV_KB_BTN(3), LV_KB_BTN(3), LV_KB_BTN(3), LV_BUTTONMATRIX_CTRL_CHECKED | 7,
     LV_BUTTONMATRIX_CTRL_CHECKED | LV_KB_BTN(1), LV_BUTTONMATRIX_CTRL_CHECKED | LV_KB_BTN(1), LV_KB_BTN(1), LV_KB_BTN(1), LV_KB_BTN(1), LV_KB_BTN(1), LV_KB_BTN(1), LV_KB_BTN(1), LV_KB_BTN(1), LV_BUTTONMATRIX_CTRL_CHECKED | LV_KB_BTN(1), LV_BUTTONMATRIX_CTRL_CHECKED | LV_KB_BTN(1), LV_BUTTONMATRIX_CTRL_CHECKED | LV_KB_BTN(1),
-    LV_KEYBOARD_CTRL_BUTTON_FLAGS | 2,
+    LV_KEYBOARD_CTRL_BUTTON_FLAGS | 2, LV_KEYBOARD_CTRL_BUTTON_FLAGS | 2,
 #if LV_USE_ARABIC_PERSIAN_CHARS == 1
     LV_KEYBOARD_CTRL_BUTTON_FLAGS | 2,
 #endif
@@ -952,6 +952,18 @@ static void lv_keyboard_ime_handle_key(lv_keyboard_t * keyboard, const char * tx
 
     if(lv_strcmp(txt, LV_SYMBOL_BACKSPACE) == 0) {
         lv_keyboard_ime_backspace(keyboard);
+        return;
+    }
+
+    /*`LV_SYMBOL_NEW_LINE` is a glyph, not a character: inserted as text it would
+     *be drawn on the screen. It has to become a real line break, after committing
+     *whatever is being composed so the newline lands below that text.*/
+    if(lv_strcmp(txt, "Enter") == 0 || lv_strcmp(txt, LV_SYMBOL_NEW_LINE) == 0) {
+        lv_keyboard_ime_commit_or_reset(keyboard);
+        lv_textarea_add_char(keyboard->ta, '\n');
+        if(lv_textarea_get_one_line(keyboard->ta)) {
+            lv_obj_send_event(keyboard->ta, LV_EVENT_READY, NULL);
+        }
         return;
     }
 
