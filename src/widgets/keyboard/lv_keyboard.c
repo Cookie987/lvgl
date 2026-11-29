@@ -1961,13 +1961,17 @@ static int lv_keyboard_collect_char_candidates(const char * pinyin, char ** out,
                     }
                 }
 
+                /*Clear the slot whenever the string is released, either way. The
+                 *same reading can appear twice in `partial` (different syllable
+                 *splits reach the same character), and the sweep below walks from
+                 *the start, so a slot left dangling here would be freed twice.*/
                 if(dup) {
                     lv_free(partial[i]);
                 }
                 else {
                     out[count++] = partial[i];
-                    partial[i] = NULL;
                 }
+                partial[i] = NULL;
             }
 
             for(int i = 0; i < partial_cnt; i++) {
@@ -2152,8 +2156,8 @@ static int lv_keyboard_collect_mixed_candidates(const char * pinyin, char *** ou
                 }
                 else {
                     list[count++] = extra[i];
-                    extra[i] = NULL;
                 }
+                extra[i] = NULL;
             }
 
             for(; i < extra_cnt; i++) {
