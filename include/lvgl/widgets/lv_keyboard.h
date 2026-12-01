@@ -70,6 +70,58 @@ LV_ATTRIBUTE_EXTERN_DATA extern const lv_obj_class_t lv_keyboard_class;
 lv_obj_t * lv_keyboard_create(lv_obj_t * parent);
 
 /*=====================
+ * Chinese IME provider
+ *====================*/
+
+/**
+ * An external pinyin engine for the Chinese IME mode.
+ *
+ * The keyboard itself knows nothing about dictionaries or files: it hands the
+ * typed pinyin to these callbacks and shows what comes back. When no provider
+ * is set, or the provider reports no matches, the built-in small dictionary is
+ * used exactly as before.
+ */
+typedef struct {
+    /**
+     * Look up candidates for a pinyin string, best first.
+     * @param pinyin     lowercase letters typed so far
+     * @param out       array of at least `max` slots; fill with pointers that
+     *                  stay valid until the next call (the keyboard copies them)
+     * @param max       capacity of `out`
+     * @param user      the `user` pointer given at registration
+     * @return          number of candidates written, 0 = no match
+     */
+    int (*candidates)(const char * pinyin, const char ** out, int max, void * user);
+    /**
+     * Return the text to show in the text area in place of the raw pinyin,
+     * typically the best full-sentence decoding. Return NULL to keep showing
+     * the pinyin. The pointer must stay valid until the next call.
+     */
+    const char * (*preedit)(const char * pinyin, void * user);
+    /**
+     * Called after the user accepted a candidate, for engines that learn.
+     */
+    void (*learn)(const char * pinyin, const char * word, void * user);
+    /** Passed back to every callback. */
+    void * user;
+} lv_keyboard_ime_provider_t;
+
+/**
+ * Register an external pinyin engine for one keyboard (NULL to go back to the
+ * built-in one).
+ * @param obj   pointer to a keyboard object
+ * @param p     the provider, or NULL
+ */
+void lv_keyboard_set_ime_provider(lv_obj_t * obj, const lv_keyboard_ime_provider_t * p);
+
+/**
+ * Register an external pinyin engine for every keyboard that has none of its own.
+ * Useful when the host has a single engine it wants all keyboards to share.
+ * @param p     the provider, or NULL
+ */
+void lv_keyboard_set_default_ime_provider(const lv_keyboard_ime_provider_t * p);
+
+/*=====================
  * Setter functions
  *====================*/
 

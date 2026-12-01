@@ -36,6 +36,9 @@
 #define LV_KEYBOARD_MAX_CANDIDATES 100
 /** Candidates shown before a page break, and the digits `1`..`8` that pick one. */
 #define LV_KEYBOARD_IME_PAGE_SIZE 8
+/** 候选条的高度下限：只用来兜住「容器还没布局、高度读到 0」的情况，
+ *正常跟随调用方给的高度（聊天页是 30px），不再额外撑高。 */
+#define LV_KEYBOARD_IME_MIN_BAR_HEIGHT 24
 /** Buttons that step to the previous/next page of candidates. */
 #define LV_KEYBOARD_IME_NAV_PREV "<"
 #define LV_KEYBOARD_IME_NAV_NEXT ">"
@@ -130,13 +133,16 @@ static void lv_keyboard_ime_handle_key(lv_keyboard_t * keyboard, const char * tx
 static void lv_keyboard_ime_commit_or_reset(lv_keyboard_t * keyboard);
 static bool lv_keyboard_ime_has_composition(const lv_keyboard_t * keyboard);
 static void lv_keyboard_ime_reset(lv_keyboard_t * keyboard, bool delete_text);
+static void lv_keyboard_ime_keep_pinyin(lv_keyboard_t * keyboard);
 static void lv_keyboard_ime_append_letter(lv_keyboard_t * keyboard, char ch);
 static void lv_keyboard_ime_backspace(lv_keyboard_t * keyboard);
 static void lv_keyboard_ime_commit(lv_keyboard_t * keyboard, const char * txt);
 static bool lv_keyboard_ime_page_step(lv_keyboard_t * keyboard, int dir);
 static void lv_keyboard_ime_clear_candidates(lv_keyboard_t * keyboard);
+static void lv_keyboard_ime_refresh(lv_keyboard_t * keyboard);
 static void lv_keyboard_ime_show_candidates(lv_keyboard_t * keyboard);
 static void lv_keyboard_ime_update_page(lv_keyboard_t * keyboard);
+static void lv_keyboard_ime_update_preedit(lv_keyboard_t * keyboard);
 static void lv_keyboard_ime_detach_candidates(lv_keyboard_t * keyboard);
 static void lv_keyboard_ime_on_target_deleted(lv_event_t * e);
 static void lv_keyboard_ime_candidate_event_cb(lv_event_t * e);
@@ -247,7 +253,10 @@ static const lv_buttonmatrix_ctrl_t default_kb_ctrl_lc_map[] = {
 static const char * const default_kb_map_uc[] = {LV_KEYBOARD_CTRL_BUTTON_MODE_SPECIAL, "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", LV_SYMBOL_BACKSPACE, "\n",
                                                  LV_KEYBOARD_CTRL_BUTTON_MODE_TEXT_LOWER, "A", "S", "D", "F", "G", "H", "J", "K", "L", LV_SYMBOL_NEW_LINE, "\n",
                                                  "_", "-", "Z", "X", "C", "V", "B", "N", "M", ".", ",", ":", "\n",
-                                                 LV_SYMBOL_CLOSE, LV_KEYBOARD_IME_BTN_ENTER_CHN,
+                                                 /*收起键盘的图标必须和小写版一致（LV_SYMBOL_KEYBOARD）；
+                                                  *这里原来写的是 LV_SYMBOL_CLOSE（✕），大写态下就成了「关闭」
+                                                  *而不是「收起键盘」，和同一行的清空语义也混了。*/
+                                                 LV_SYMBOL_KEYBOARD, LV_KEYBOARD_IME_BTN_ENTER_CHN,
 #if LV_USE_ARABIC_PERSIAN_CHARS == 1
                                                  LV_KEYBOARD_CTRL_BUTTON_MODE_TEXT_ARABIC,
 #endif
@@ -427,9 +436,10 @@ void lv_keyboard_set_mode(lv_obj_t * obj, lv_keyboard_mode_t mode)
     lv_keyboard_t * keyboard = (lv_keyboard_t *)obj;
     if(keyboard->mode == mode) return;
 
-    /*Leaving pinyin mode with an uncommitted composition would strand the pinyin
-     *in the text area with no candidate list to resolve it, so commit it first.*/
-    lv_keyboard_ime_commit_or_reset(keyboard);
+    /*Leaving pinyin mode with an uncommitted composition: drop the composition
+     *but keep the pinyin the user typed. Silently committing the first candidate
+     *would rewrite their text just because they switched to English.*/
+    lv_keyboard_ime_keep_pinyin(keyboard);
 
     keyboard->mode = mode;
     lv_keyboard_update_map(obj);
@@ -459,6 +469,28 @@ void lv_keyboard_reset_ime(lv_obj_t * obj)
 {
     LV_CHECK_OBJ(obj, MY_CLASS, return);
     lv_keyboard_ime_reset((lv_keyboard_t *)obj, false);
+}
+
+void lv_keyboard_set_ime_provider(lv_obj_t * obj, const lv_keyboard_ime_provider_t * p)
+{
+    LV_CHECK_OBJ(obj, MY_CLASS, return);
+    lv_keyboard_t * keyboard = (lv_keyboard_t *)obj;
+    /*The old engine may have produced the current candidates; drop them so the
+     *next search starts from the new engine with a clean slate.*/
+    lv_keyboard_ime_reset(keyboard, false);
+    keyboard->ime_provider = p;
+}
+
+static const lv_keyboard_ime_provider_t * lv_keyboard_default_ime_provider = NULL;
+
+void lv_keyboard_set_default_ime_provider(const lv_keyboard_ime_provider_t * p)
+{
+    lv_keyboard_default_ime_provider = p;
+}
+
+static const lv_keyboard_ime_provider_t * lv_keyboard_effective_ime_provider(const lv_keyboard_t * keyboard)
+{
+    return keyboard->ime_provider ? keyboard->ime_provider : lv_keyboard_default_ime_provider;
 }
 
 void lv_keyboard_set_popovers(lv_obj_t * obj, bool en)
@@ -686,6 +718,9 @@ static void lv_keyboard_constructor(const lv_obj_class_t * class_p, lv_obj_t * o
     keyboard->candidate_page = 0;
     keyboard->total_candidates = 0;
     keyboard->candidates_list = NULL;
+    keyboard->ime_provider = NULL;
+    keyboard->preedit_text = NULL;
+    keyboard->preedit_len = 0;
 
     lv_obj_align(obj, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_add_event_cb(obj, lv_keyboard_def_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
@@ -712,6 +747,10 @@ static void lv_keyboard_destructor(const lv_obj_class_t * class_p, lv_obj_t * ob
     }
 
     lv_keyboard_ime_detach_candidates(keyboard);
+    if(keyboard->preedit_text) {
+        lv_free(keyboard->preedit_text);
+        keyboard->preedit_text = NULL;
+    }
 }
 
 /**
@@ -764,10 +803,11 @@ static void lv_keyboard_update_ctrl_map(lv_obj_t * obj)
  **********************/
 
 /**
- * Rewrite the part of the text area that holds the composition. The composed
- * pinyin was echoed into the text area starting at `pinyin_start_pos`, so it is
- * deleted from the back: deleting a multi-byte character moves the cursor left
- * by that character's full width.
+ * Rewrite the part of the text area that holds the composition. Whatever is
+ * shown there (the raw pinyin, or a decoded preedit text) was written starting
+ * at `pinyin_start_pos` and occupies `preedit_len` characters. It is deleted from the
+ * back: deleting a multi-byte character moves the cursor left by that
+ * character's full width.
  * @param keyboard pointer to the keyboard
  * @param text     text to leave in place of the composition, or NULL to just
  *                 remove it
@@ -779,17 +819,77 @@ static void lv_keyboard_ime_replace_composition(lv_keyboard_t * keyboard, const 
         return;
     }
 
-    size_t len = lv_strlen(keyboard->pinyin_buf);
-    if(len > 0) {
-        lv_textarea_set_cursor_pos(keyboard->ta, keyboard->pinyin_start_pos + (uint32_t)len);
-        for(size_t i = 0; i < len; i++) {
+    /*`cursor.pos` counts characters, not bytes. The composition text is
+     *either ASCII pinyin (1 byte = 1 char) or UTF-8 Chinese (3 bytes = 1 char),
+     *so the count has to be taken from the text, not from the buffer length.
+     *`preedit_len` is the only thing that knows what is actually in the text
+     *area: on the very first letter it is still 0 even though pinyin_buf is
+     *not, and deleting by the buffer length there would eat the user's text.*/
+    uint32_t chars = keyboard->preedit_len;
+    if(chars > 0) {
+        lv_textarea_set_cursor_pos(keyboard->ta, keyboard->pinyin_start_pos + chars);
+        for(uint32_t i = 0; i < chars; i++) {
             lv_textarea_delete_char(keyboard->ta);
         }
     }
+    keyboard->preedit_len = 0;
 
     if(text != NULL && text[0] != '\0') {
         lv_textarea_add_text(keyboard->ta, text);
     }
+}
+
+/**
+ * Replace what the text area shows for the composition with whatever the
+ * engine's `preedit` callback returns (usually the best decoding so far), or
+ * with the raw pinyin when there is no engine or it has nothing to say. The
+ * composition is never allowed to vanish, so when the engine's text is empty
+ * the pinyin stays.
+ * @param keyboard pointer to the keyboard
+ */
+static void lv_keyboard_ime_update_preedit(lv_keyboard_t * keyboard)
+{
+    if(keyboard->ta == NULL || !lv_obj_is_valid(keyboard->ta)) {
+        keyboard->ta = NULL;
+        return;
+    }
+    if(!lv_keyboard_ime_has_composition(keyboard)) {
+        return;
+    }
+
+    const char * shown = keyboard->pinyin_buf;
+    const lv_keyboard_ime_provider_t * prov = lv_keyboard_effective_ime_provider(keyboard);
+    if(prov && prov->preedit) {
+        const char * text = prov->preedit(keyboard->pinyin_buf, prov->user);
+        if(text != NULL && text[0] != '\0') {
+            shown = text;
+        }
+    }
+
+    /*Same text as what is already there: nothing to redraw.*/
+    if(keyboard->preedit_text && lv_strcmp(keyboard->preedit_text, shown) == 0) {
+        return;
+    }
+
+    /*Delete the current composition text and write the new one at the same spot.
+     *Only `preedit_len` knows what is really in the text area (see
+     *replace_composition); on the first letter it is 0 and nothing is deleted.*/
+    uint32_t chars = keyboard->preedit_len;
+    if(chars > 0) {
+        lv_textarea_set_cursor_pos(keyboard->ta, keyboard->pinyin_start_pos + chars);
+        for(uint32_t i = 0; i < chars; i++) {
+            lv_textarea_delete_char(keyboard->ta);
+        }
+    }
+    lv_textarea_add_text(keyboard->ta, shown);
+    keyboard->preedit_len = (uint16_t) lv_keyboard_utf8_char_count(shown);
+
+    char * copy = lv_strdup(shown);
+    if(copy) {
+        if(keyboard->preedit_text) lv_free(keyboard->preedit_text);
+        keyboard->preedit_text = copy;
+    }
+    lv_textarea_set_cursor_pos(keyboard->ta, keyboard->pinyin_start_pos + keyboard->preedit_len);
 }
 
 static bool lv_keyboard_ime_has_composition(const lv_keyboard_t * keyboard)
@@ -834,6 +934,43 @@ static void lv_keyboard_ime_commit_or_reset(lv_keyboard_t * keyboard)
 }
 
 /**
+ * Drop the cached preedit text. Must run whenever the composition ends, otherwise
+ * the next composition's "same text, nothing to redraw" shortcut compares against
+ * a stale string and skips the redraw.
+ * @param keyboard pointer to the keyboard
+ */
+static void lv_keyboard_ime_clear_preedit_text(lv_keyboard_t * keyboard)
+{
+    if(keyboard->preedit_text) {
+        lv_free(keyboard->preedit_text);
+        keyboard->preedit_text = NULL;
+    }
+}
+
+/**
+ * End the composition but keep what the user typed: the text area is left with the
+ * raw pinyin instead of a candidate. Used by Enter and by switching layouts.
+ *
+ * The preedit may be showing a segmented form (`jin tian`); this restores the
+ * letters exactly as typed (`jintian`) so the text area never keeps a rewrite the
+ * user did not ask for.
+ * @param keyboard pointer to the keyboard
+ */
+static void lv_keyboard_ime_keep_pinyin(lv_keyboard_t * keyboard)
+{
+    if(!lv_keyboard_ime_has_composition(keyboard)) {
+        return;
+    }
+
+    lv_keyboard_ime_replace_composition(keyboard, keyboard->pinyin_buf);
+    keyboard->pinyin_buf[0] = '\0';
+    keyboard->pinyin_start_pos = 0;
+    keyboard->preedit_len = 0;
+    lv_keyboard_ime_clear_preedit_text(keyboard);
+    lv_keyboard_ime_clear_candidates(keyboard);
+}
+
+/**
  * Forget the composition.
  * @param keyboard    pointer to the keyboard
  * @param delete_text true to also remove the echoed pinyin from the text area
@@ -850,6 +987,8 @@ static void lv_keyboard_ime_reset(lv_keyboard_t * keyboard, bool delete_text)
 
     keyboard->pinyin_buf[0] = '\0';
     keyboard->pinyin_start_pos = 0;
+    keyboard->preedit_len = 0;
+    lv_keyboard_ime_clear_preedit_text(keyboard);
     lv_keyboard_ime_clear_candidates(keyboard);
 }
 
@@ -868,8 +1007,19 @@ static void lv_keyboard_ime_commit(lv_keyboard_t * keyboard, const char * txt)
     }
 
     lv_keyboard_ime_replace_composition(keyboard, txt);
+
+    /*Tell the engine which word won, so it can learn. Do this after the text
+     *area is updated but before the composition is forgotten, since the engine
+     *needs the pinyin that produced the word.*/
+    const lv_keyboard_ime_provider_t * prov = lv_keyboard_effective_ime_provider(keyboard);
+    if(prov && prov->learn) {
+        prov->learn(keyboard->pinyin_buf, txt, prov->user);
+    }
+
     keyboard->pinyin_buf[0] = '\0';
     keyboard->pinyin_start_pos = 0;
+    keyboard->preedit_len = 0;
+    lv_keyboard_ime_clear_preedit_text(keyboard);
     lv_keyboard_ime_clear_candidates(keyboard);
 }
 /**
@@ -895,10 +1045,11 @@ static void lv_keyboard_ime_append_letter(lv_keyboard_t * keyboard, char ch)
         keyboard->pinyin_start_pos = lv_textarea_get_cursor_pos(keyboard->ta);
     }
 
-    lv_textarea_add_char(keyboard->ta, (uint32_t)ch);
     keyboard->pinyin_buf[len] = ch;
     keyboard->pinyin_buf[len + 1] = '\0';
-    lv_keyboard_ime_show_candidates(keyboard);
+    /*The text area shows either the engine's decoded text or the raw pinyin;
+     *lv_keyboard_ime_refresh() decides which and redraws it.*/
+    lv_keyboard_ime_refresh(keyboard);
 }
 
 /**
@@ -918,17 +1069,17 @@ static void lv_keyboard_ime_backspace(lv_keyboard_t * keyboard)
         return;
     }
 
-    size_t len = lv_strlen(keyboard->pinyin_buf);
-    lv_textarea_delete_char(keyboard->ta);
-    keyboard->pinyin_buf[len - 1] = '\0';
+    keyboard->pinyin_buf[lv_strlen(keyboard->pinyin_buf) - 1] = '\0';
 
     if(keyboard->pinyin_buf[0] == '\0') {
+        /*Last letter gone: remove the composition text and the candidates.*/
+        lv_keyboard_ime_replace_composition(keyboard, NULL);
         keyboard->pinyin_start_pos = 0;
         lv_keyboard_ime_clear_candidates(keyboard);
         return;
     }
 
-    lv_keyboard_ime_show_candidates(keyboard);
+    lv_keyboard_ime_refresh(keyboard);
 }
 
 /**
@@ -956,10 +1107,17 @@ static void lv_keyboard_ime_handle_key(lv_keyboard_t * keyboard, const char * tx
     }
 
     /*`LV_SYMBOL_NEW_LINE` is a glyph, not a character: inserted as text it would
-     *be drawn on the screen. It has to become a real line break, after committing
-     *whatever is being composed so the newline lands below that text.*/
+     *be drawn on the screen. It has to become a real line break.
+     *
+     *While a composition is open, Enter only ends the composition and keeps the
+     *letters: the newline itself is swallowed. Otherwise every "I typed English
+     *by mistake" recovery would also insert a line break the user did not ask
+     *for, and the IME would still be rewriting their text.*/
     if(lv_strcmp(txt, "Enter") == 0 || lv_strcmp(txt, LV_SYMBOL_NEW_LINE) == 0) {
-        lv_keyboard_ime_commit_or_reset(keyboard);
+        if(lv_keyboard_ime_has_composition(keyboard)) {
+            lv_keyboard_ime_keep_pinyin(keyboard);
+            return;
+        }
         lv_textarea_add_char(keyboard->ta, '\n');
         if(lv_textarea_get_one_line(keyboard->ta)) {
             lv_obj_send_event(keyboard->ta, LV_EVENT_READY, NULL);
@@ -999,8 +1157,17 @@ static void lv_keyboard_ime_handle_key(lv_keyboard_t * keyboard, const char * tx
         }
     }
 
-    /*Everything else ends the composition and then behaves normally. This also
-     *covers the space key when nothing is being composed.*/
+    /*Space ends the composition and then inserts a real space. The key's label
+     *is 拼音/QWERTY/符号 —— it names the layout, not the character —— so the
+     *generic "add the button text" path below would type that word into the
+     *text area when nothing was being composed.*/
+    if(lv_keyboard_is_space_key(txt)) {
+        lv_keyboard_ime_commit_or_reset(keyboard);
+        lv_textarea_add_char(keyboard->ta, ' ');
+        return;
+    }
+
+    /*Everything else ends the composition and then behaves normally.*/
     lv_keyboard_ime_commit_or_reset(keyboard);
     lv_textarea_add_text(keyboard->ta, txt);
 }
@@ -1181,6 +1348,32 @@ static bool lv_keyboard_ime_ensure_buttonmatrix(lv_keyboard_t * keyboard)
         lv_obj_add_event_cb(keyboard->candidate_btnm, lv_keyboard_ime_candidate_event_cb,
                             LV_EVENT_VALUE_CHANGED, keyboard);
         lv_obj_set_style_base_dir(keyboard->candidate_btnm, LV_BASE_DIR_LTR, 0);
+
+        /*候选条只显示文字、背景透明时，可点区域看起来只有一条细线，用户不知道
+         *能点哪儿。这里给每个候选画成一块浅灰圆角「胶囊」，整块都能点。
+         *padding 全给 0，行高完全由矩阵高度决定，不再被主题的默认 padding 吃掉。*/
+        lv_obj_set_style_pad_all(keyboard->candidate_btnm, 0, 0);
+        lv_obj_set_style_pad_row(keyboard->candidate_btnm, 0, 0);
+        lv_obj_set_style_pad_column(keyboard->candidate_btnm, 0, 0);
+        lv_obj_set_style_bg_opa(keyboard->candidate_btnm, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(keyboard->candidate_btnm, 0, 0);
+        lv_obj_set_style_shadow_width(keyboard->candidate_btnm, 0, 0);
+
+        /*候选做成一枚深灰胶囊 + 白字：聊天页背景是浅灰（#f2f3f5），
+         *黑 20% 叠上去是中灰、配黑字发闷；加深到 55% 并改白字，对比度才够。*/
+        lv_obj_set_style_bg_color(keyboard->candidate_btnm, lv_color_hex(0x000000), LV_PART_ITEMS);
+        lv_obj_set_style_bg_opa(keyboard->candidate_btnm, LV_OPA_50, LV_PART_ITEMS);
+        lv_obj_set_style_text_color(keyboard->candidate_btnm, lv_color_white(), LV_PART_ITEMS);
+        lv_obj_set_style_radius(keyboard->candidate_btnm, 6, LV_PART_ITEMS);
+        lv_obj_set_style_pad_all(keyboard->candidate_btnm, 2, LV_PART_ITEMS);
+        lv_obj_set_style_border_width(keyboard->candidate_btnm, 0, LV_PART_ITEMS);
+        lv_obj_set_style_shadow_width(keyboard->candidate_btnm, 0, LV_PART_ITEMS);
+
+        /*按下时用主题蓝加深，白字保持。*/
+        lv_obj_set_style_bg_color(keyboard->candidate_btnm, lv_color_hex(0x1f95f6),
+                                  LV_PART_ITEMS | LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(keyboard->candidate_btnm, LV_OPA_COVER,
+                                LV_PART_ITEMS | LV_STATE_PRESSED);
     }
 
     return true;
@@ -1252,8 +1445,17 @@ static void lv_keyboard_ime_update_page(lv_keyboard_t * keyboard)
 
     lv_buttonmatrix_set_map(keyboard->candidate_btnm, map);
     lv_buttonmatrix_set_ctrl_map(keyboard->candidate_btnm, ctrl_map);
-    lv_obj_set_size(keyboard->candidate_btnm, lv_obj_get_width(keyboard->candidate_list),
-                    lv_obj_get_height(keyboard->candidate_list));
+
+    /*高度跟容器走：调用方想多高就多高（聊天页原来 30px 就还是 30px）。
+     *下限只兜住「容器尚未布局、读到 0」的情况，避免矩阵被压成一条线。
+     *字体跟随键盘，保证中文用同一套字形。*/
+    int32_t h = lv_obj_get_height(keyboard->candidate_list);
+    if(h < LV_KEYBOARD_IME_MIN_BAR_HEIGHT) {
+        h = LV_KEYBOARD_IME_MIN_BAR_HEIGHT;
+    }
+    lv_obj_set_style_text_font(keyboard->candidate_btnm,
+                               lv_obj_get_style_text_font((lv_obj_t *)keyboard, LV_PART_MAIN), 0);
+    lv_obj_set_size(keyboard->candidate_btnm, lv_obj_get_width(keyboard->candidate_list), h);
     lv_obj_center(keyboard->candidate_btnm);
     lv_obj_set_hidden(keyboard->candidate_btnm, false);
 
@@ -1270,6 +1472,17 @@ static void lv_keyboard_ime_update_page(lv_keyboard_t * keyboard)
  * that there is nothing to show.
  * @param keyboard pointer to the keyboard
  */
+/**
+ * Recompute the candidates and redraw the composition text after the pinyin
+ * changed. One place so letter and backspace paths cannot drift apart.
+ * @param keyboard pointer to the keyboard
+ */
+static void lv_keyboard_ime_refresh(lv_keyboard_t * keyboard)
+{
+    lv_keyboard_ime_show_candidates(keyboard);
+    lv_keyboard_ime_update_preedit(keyboard);
+}
+
 static void lv_keyboard_ime_show_candidates(lv_keyboard_t * keyboard)
 {
     if(!lv_keyboard_ime_has_composition(keyboard)) {
@@ -1278,7 +1491,37 @@ static void lv_keyboard_ime_show_candidates(lv_keyboard_t * keyboard)
     }
 
     char ** candidates = NULL;
-    int count = lv_keyboard_collect_mixed_candidates(keyboard->pinyin_buf, &candidates);
+    int count = 0;
+
+    /*Ask the external engine first, if there is one. It reports how many it
+     *found; 0 means "nothing" and the built-in search runs instead, so a host
+     *whose dictionary failed to load just gets the old behaviour back.*/
+    const lv_keyboard_ime_provider_t * prov = lv_keyboard_effective_ime_provider(keyboard);
+    if(prov && prov->candidates) {
+        const char * found[LV_KEYBOARD_MAX_CANDIDATES];
+        int n = prov->candidates(keyboard->pinyin_buf, found, LV_KEYBOARD_MAX_CANDIDATES, prov->user);
+        if(n > 0) {
+            if(n > LV_KEYBOARD_MAX_CANDIDATES) n = LV_KEYBOARD_MAX_CANDIDATES;
+            candidates = lv_malloc(sizeof(char *) * n);
+            if(candidates) {
+                int kept = 0;
+                for(int i = 0; i < n; i++) {
+                    if(found[i] == NULL || found[i][0] == '\0') continue;
+                    candidates[kept] = lv_strdup(found[i]);
+                    if(candidates[kept]) kept++;
+                }
+                count = kept;
+                if(kept == 0) {
+                    lv_free(candidates);
+                    candidates = NULL;
+                }
+            }
+        }
+    }
+
+    if(candidates == NULL) {
+        count = lv_keyboard_collect_mixed_candidates(keyboard->pinyin_buf, &candidates);
+    }
 
     /*The search above still reads the old strings through the trie, so the
      *previous list is only released now that it is done with.*/
@@ -1310,6 +1553,8 @@ static void lv_keyboard_ime_on_target_deleted(lv_event_t * e)
         keyboard->ta = NULL;
         keyboard->pinyin_buf[0] = '\0';
         keyboard->pinyin_start_pos = 0;
+        keyboard->preedit_len = 0;
+        lv_keyboard_ime_clear_preedit_text(keyboard);
         lv_keyboard_ime_clear_candidates(keyboard);
         return;
     }

@@ -25,8 +25,9 @@ extern "C" {
  *      DEFINES
  *********************/
 
-/** Longest pinyin sequence the Chinese IME keeps as its composition, excluding the terminator. */
-#define LV_KEYBOARD_IME_PINYIN_BUF_SIZE 16
+/** Longest pinyin sequence the Chinese IME keeps as its composition, excluding the terminator.
+ *Must be long enough for a whole sentence: `jintianwanshangchishenmehaone` is 31 letters. */
+#define LV_KEYBOARD_IME_PINYIN_BUF_SIZE 64
 
 /**********************
  *      TYPEDEFS
@@ -48,9 +49,12 @@ struct _lv_keyboard_t {
     uint16_t pinyin_start_pos;  /**< Textarea position where the composition starts */
     const char ** candidate_map; /**< Candidate button matrix map, owned by the keyboard */
     uint8_t candidate_cnt;      /**< Candidates visible on the current page */
-    int8_t candidate_page;      /**< Index of the first candidate on the current page */
+    int16_t candidate_page;      /**< Index of the first candidate on the current page */
     int16_t total_candidates;   /**< Number of candidates in candidates_list */
     char ** candidates_list;    /**< Owned candidate strings for the current input */
+    const lv_keyboard_ime_provider_t * ime_provider; /**< External engine, NULL = built-in search */
+    char * preedit_text;        /**< Text shown in place of the pinyin, owned by the keyboard */
+    uint16_t preedit_len;       /**< Characters (not bytes) the preedit occupies in the text area */
 };
 
 
