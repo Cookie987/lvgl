@@ -420,6 +420,9 @@ void lv_keyboard_set_textarea(lv_obj_t * obj, lv_obj_t * ta)
     /*Hide the cursor of the old Text area if cursor management is enabled*/
     if(keyboard->ta) {
         lv_obj_remove_state(keyboard->ta, LV_STATE_FOCUSED);
+        /*Stop watching the old one: the new text area replaces it as the target,
+         *and a lingering callback would clear `ta` for the wrong object.*/
+        lv_obj_remove_event_cb_with_user_data(keyboard->ta, lv_keyboard_ime_on_target_deleted, keyboard);
     }
 
     keyboard->ta = ta;
@@ -427,6 +430,10 @@ void lv_keyboard_set_textarea(lv_obj_t * obj, lv_obj_t * ta)
     /*Show the cursor of the new Text area if cursor management is enabled*/
     if(keyboard->ta) {
         lv_obj_add_state(keyboard->ta, LV_STATE_FOCUSED);
+        /*跟踪它的销毁：textarea 可能先于键盘被删（Lua 应用退出时会整页
+         *`lv_obj_clean`），不跟踪的话 `keyboard->ta` 会悬空，析构里的
+         *`lv_obj_is_valid(ta)` 解引用已释放内存 → LoadProhibited 崩溃。*/
+        lv_obj_add_event_cb(keyboard->ta, lv_keyboard_ime_on_target_deleted, LV_EVENT_DELETE, keyboard);
     }
 }
 
