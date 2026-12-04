@@ -1132,28 +1132,34 @@ static void lv_keyboard_ime_handle_key(lv_keyboard_t * keyboard, const char * tx
         return;
     }
 
+    /*The arrows page through candidates first and only move the text cursor
+     *once there is nothing left to page. They never insert the glyph: the
+     *`LV_SYMBOL_*` icons are font characters and would show up in the text.*/
+    if(lv_strcmp(txt, LV_SYMBOL_LEFT) == 0) {
+        if(!lv_keyboard_ime_has_composition(keyboard) || !lv_keyboard_ime_page_step(keyboard, -1)) {
+            lv_textarea_cursor_left(keyboard->ta);
+        }
+        return;
+    }
+
+    if(lv_strcmp(txt, LV_SYMBOL_RIGHT) == 0) {
+        if(!lv_keyboard_ime_has_composition(keyboard) || !lv_keyboard_ime_page_step(keyboard, 1)) {
+            lv_textarea_cursor_right(keyboard->ta);
+        }
+        return;
+    }
+
     if(lv_keyboard_ime_has_composition(keyboard)) {
-        /*`1`..`8` pick a candidate from the page on screen.*/
+        /*`1`..`8` pick a candidate from the page on screen. The page may hold
+         *fewer than 8 entries (two-character candidates are wider), so anything
+         *past the visible count has to be ignored — otherwise pressing `6` on a
+         *five-candidate page would commit a candidate that is not on screen.*/
         if(txt[0] >= '1' && txt[0] <= '8' && txt[1] == '\0') {
-            int idx = keyboard->candidate_page + (txt[0] - '1');
-            if(idx < keyboard->total_candidates && keyboard->candidates_list != NULL) {
+            int local = txt[0] - '1';
+            int idx = keyboard->candidate_page + local;
+            if(local < keyboard->candidate_cnt && idx < keyboard->total_candidates &&
+               keyboard->candidates_list != NULL) {
                 lv_keyboard_ime_commit(keyboard, keyboard->candidates_list[idx]);
-            }
-            return;
-        }
-
-        /*The arrows page through candidates first and only move the text cursor
-         *once there is nothing left to page.*/
-        if(lv_strcmp(txt, LV_SYMBOL_LEFT) == 0) {
-            if(!lv_keyboard_ime_page_step(keyboard, -1)) {
-                lv_textarea_cursor_left(keyboard->ta);
-            }
-            return;
-        }
-
-        if(lv_strcmp(txt, LV_SYMBOL_RIGHT) == 0) {
-            if(!lv_keyboard_ime_page_step(keyboard, 1)) {
-                lv_textarea_cursor_right(keyboard->ta);
             }
             return;
         }
@@ -1197,7 +1203,7 @@ static bool lv_keyboard_ime_page_step(lv_keyboard_t * keyboard, int dir)
             return false;
         }
 
-        keyboard->candidate_page = (int8_t)next;
+        keyboard->candidate_page = (int16_t)next;
         lv_keyboard_ime_update_page(keyboard);
         return true;
     }
@@ -1208,7 +1214,13 @@ static bool lv_keyboard_ime_page_step(lv_keyboard_t * keyboard, int dir)
         }
 
         /*Pages hold a variable number of candidates, so walk forward from the
-         *start to find the one before the current page.*/
+         *start to find the one right before the current page.
+         *
+         *The page found here is the one whose `start + visible` lands exactly on
+         *the current page. An earlier version kept `prev` from the *previous*
+         *iteration and never reassigned it on the exit path, so going back from
+         *page 2 landed on page 0 and page 3 on page 1 — one page was skipped
+         *every time.*/
         int prev = 0;
         int scan = 0;
         while(scan < keyboard->candidate_page) {
@@ -1219,14 +1231,14 @@ static bool lv_keyboard_ime_page_step(lv_keyboard_t * keyboard, int dir)
 
             int next = scan + visible;
             if(next >= keyboard->candidate_page) {
+                prev = scan;
                 break;
             }
 
-            prev = scan;
             scan = next;
         }
 
-        keyboard->candidate_page = (int8_t)prev;
+        keyboard->candidate_page = (int16_t)prev;
         lv_keyboard_ime_update_page(keyboard);
         return true;
     }
@@ -1406,7 +1418,7 @@ static void lv_keyboard_ime_update_page(lv_keyboard_t * keyboard)
         keyboard->candidate_page = 0;
     }
     if(keyboard->candidate_page >= keyboard->total_candidates) {
-        keyboard->candidate_page = (int8_t)(keyboard->total_candidates - 1);
+        keyboard->candidate_page = (int16_t)(keyboard->total_candidates - 1);
     }
 
     int start = keyboard->candidate_page;
